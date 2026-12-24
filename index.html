@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+  <title>모바일 P2P 보안 파일 전송 (클라이언트)</title>
+  <style>
+    :root {
+      --bg: #f4f7fc; --surface: #fff; --text: #111827; --muted: #556070;
+      --border: #dfe5f0; --primary: #4f39cc; --brand: linear-gradient(135deg,#29529d 0%,#4f39cc 100%);
+      --danger: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.45; }
+    .wrap { max-width: 500px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+    .head { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .head h1 { margin: 0; font-size: 16px; }
+    .head small { color: var(--muted); font-size: 11px; }
+    .pill { padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; white-space: nowrap; }
+    .pill.ok { background: #dcfce7; color: #15803d; border-color: #86efac; }
+    .banner { background: #eef2ff; border: 1px solid #c7d2fe; color: #1e3a8a; border-radius: 11px; padding: 9px 11px; font-size: 11.5px; font-weight: 600; }
+    .alert { border-radius: 10px; padding: 9px 11px; font-size: 12px; font-weight: 700; display: none; }
+    .alert.show { display: block; }
+    .alert.info { background: #e7edf9; color: #1e3a8a; }
+    .alert.success { background: #dcfce7; color: #15803d; }
+    .alert.error { background: #fee2e2; color: #b91c1c; }
+    .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: #e7edf9; padding: 4px; border-radius: 11px; }
+    .tab { border: none; background: transparent; padding: 8px; border-radius: 8px; font-weight: 700; color: #475569; cursor: pointer; }
+    .tab.active { background: #fff; color: var(--primary); }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 13px; display: flex; flex-direction: column; gap: 9px; }
+    .card h2 { margin: 0; font-size: 14px; }
+    label { font-size: 11.5px; font-weight: 700; color: #334155; display: block; margin-bottom: 3px; }
+    input[type="password"], textarea { width: 100%; border: 1px solid #cbd5e1; border-radius: 9px; padding: 9px 10px; font-size: 12.5px; font-family: inherit; }
+    textarea { min-height: 70px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+    .btn-row { display: flex; gap: 8px; }
+    .btn { flex: 1; border: 1px solid transparent; border-radius: 10px; padding: 10px 12px; font-weight: 800; font-size: 13px; cursor: pointer; }
+    .btn-primary { background: var(--brand); color: #fff; }
+    .btn-ghost { background: #f8f9fe; color: #334155; border-color: #d8e0ef; }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .sas { background: #f0fdf4; border: 1px solid #86efac; border-radius: 10px; padding: 10px; display: flex; justify-content: space-between; align-items: center; }
+    .sas strong { font-size: 12px; color: #166534; display: block; }
+    .sas small { font-size: 10.5px; color: #15803d; }
+    .sas-code { font-family: ui-monospace, monospace; font-size: 18px; font-weight: 800; color: #14532d; letter-spacing: 0.08em; }
+    .progress { height: 8px; border-radius: 999px; background: #e2e8f0; overflow: hidden; }
+    .progress > div { height: 100%; width: 0%; background: var(--brand); }
+    .item { border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #f8fafc; }
+    .item-meta { min-width: 0; flex: 1; }
+    .item-name { font-weight: 800; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .item-size { font-size: 11px; color: var(--muted); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <div>
+        <h1>모바일 P2P 보안 전송</h1>
+        <small>ECDH P-256 + AES-256-GCM 이중암호화</small>
+      </div>
+      <span id="statusPill" class="pill">대기 중</span>
+    </div>
+
+    <div class="banner">
+      기기 정보 비공개: 모델명·OS·전화번호·IP·User-Agent를 절대 전송하지 않습니다.
+    </div>
+    <div id="alert" class="alert"></div>
+
+    <div class="tabs hidden">
+      <button id="tabRt" class="tab active" type="button">실시간 P2P</button>
+      <button id="tabOff" class="tab" type="button">암호화 파일 (.ggp2p)</button>
+    </div>
+
+    <div id="panelRt">
+      <div class="card">
+        <h2>1단계 · PC 연결 코드로 응답 생성</h2>
+        <div>
+          <label for="pinRt">선택 보안 PIN (PC와 동일 입력 시 추가 바인딩)</label>
+          <input id="pinRt" type="password" placeholder="비워두면 ECDH만으로 키 유도">
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-weight:600;color:#475569;">
+          <input id="useStun" type="checkbox"> 다른 네트워크용 STUN 허용
+        </label>
+        <div class="btn-row">
+          <button id="qrScanBtn" class="btn btn-primary" type="button">📷 PC QR 코드 스캔</button>
+          <button id="resetBtn" class="btn btn-ghost" type="button">초기화</button>
+        </div>
+        <div id="qrScanWrap" class="hidden" style="background:#000;border-radius:12px;overflow:hidden;position:relative;">
+          <video id="qrVideo" playsinline autoplay muted style="width:100%;max-height:280px;display:block;object-fit:cover;"></video>
+          <button id="qrStopBtn" type="button" class="btn btn-danger" style="position:absolute;bottom:10px;right:10px;padding:6px 12px;font-size:12px;flex:none;">스캔 중지</button>
+        </div>
+        <div>
+          <label for="offerIn">① QR 스캔 시 자동 입력됩니다 (수동 붙여넣기 가능)</label>
+          <textarea id="offerIn" placeholder="QR 스캔 또는 PC의 P2P1:... 코드 붙여넣기" style="min-height:56px;"></textarea>
+        </div>
+        <div class="btn-row">
+          <button id="makeAnsBtn" class="btn btn-ghost" type="button">수동 연결하기</button>
+        </div>
+        <div id="ansWrap" class="hidden">
+          <label for="ansOut">② 아래 응답 코드를 PC에 붙여넣으세요</label>
+          <textarea id="ansOut" readonly></textarea>
+          <div class="btn-row" style="margin-top:6px;">
+            <button id="copyAnsBtn" class="btn btn-ghost" type="button">응답 코드 복사</button>
+          </div>
+        </div>
+        <div id="sasBox" class="sas hidden">
+          <div><strong>익명 PC와 연결됨</strong><small>양쪽 코드 일치 여부 확인</small></div>
+          <span id="sasCode" class="sas-code">---</span>
+        </div>
+      </div>
+
+      <div id="txCard" class="card hidden" style="margin-top:10px;">
+        <h2>2단계 · 파일 송수신</h2>
+        <button id="pickSendBtn" class="btn btn-primary" type="button">파일 선택 후 이중암호화 전송</button>
+        <input id="sendFile" type="file" class="hidden">
+        <div id="progWrap" class="hidden">
+          <div class="progress"><div id="progFill"></div></div>
+          <small id="progLabel"></small>
+        </div>
+        <div id="recvList"></div>
+        <button id="wipeBtn" class="btn btn-danger" type="button">수신 파일 메모리 즉시 파기</button>
+      </div>
+    </div>
+
+    <div id="panelOff" class="hidden">
+      <div class="card">
+        <h2>오프라인 / 방화벽 대체 (.ggp2p)</h2>
+        <div>
+          <label for="pinOff">선택 보안 PIN (PC와 동일 입력)</label>
+          <input id="pinOff" type="password" placeholder="선택 입력">
+        </div>
+        <div>
+          <label for="mobPub">내 모바일 1회용 수신 공개키</label>
+          <textarea id="mobPub" readonly></textarea>
+          <div class="btn-row" style="margin-top:6px;">
+            <button id="regenOffBtn" class="btn btn-ghost" type="button">새 공개키</button>
+            <button id="copyMobPubBtn" class="btn btn-ghost" type="button">복사</button>
+          </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:10px;">
+        <h2>PC로 보낼 파일 암호화 (.ggp2p)</h2>
+        <div>
+          <label for="pcPubIn">PC 수신 공개키 붙여넣기</label>
+          <textarea id="pcPubIn" placeholder="PC 창의 공개키 입력"></textarea>
+        </div>
+        <button id="offEncBtn" class="btn btn-primary" type="button">파일 선택 후 이중암호화</button>
+        <input id="offEncFile" type="file" class="hidden">
+      </div>
+      <div class="card" style="margin-top:10px;">
+        <h2>PC에서 받은 .ggp2p 복호화</h2>
+        <button id="offDecBtn" class="btn btn-primary" type="button">.ggp2p 파일 선택 후 복호화</button>
+        <input id="offDecFile" type="file" accept=".ggp2p,.json" class="hidden">
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+      const IV = 12, CHUNK = 32 * 1024, MAX_SIZE = 100 * 1024 * 1024;
+      const ENC = new TextEncoder(), DEC = new TextDecoder();
+      const b64u = (u) => {
+        let s = "";
+        for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+        return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+      };
+      const unb64u = (s) => {
+        const c = String(s || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+        const p = c + "=".repeat((4 - (c.length % 4)) % 4);
+        const b = atob(p), u = new Uint8Array(b.length);
+        for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+        return u;
+      };
+      const cat = (...arrs) => {
+        let n = 0; for (const a of arrs) n += a.length;
+        const o = new Uint8Array(n); let off = 0;
+        for (const a of arrs) { o.set(a, off); off += a.length; }
+        return o;
+      };
+      const cmp = (a, b) => {
+        const m = Math.min(a.length, b.length);
+        for (let i = 0; i < m; i++) if (a[i] !== b[i]) return a[i] - b[i];
+        return a.length - b.length;
+      };
+      const wipe = (u) => { if (u && u.fill) u.fill(0); };
+
+      async function genKey() {
+        const kp = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+        const raw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+        return { privateKey: kp.privateKey, publicKeyRaw: raw, publicKeyB64: b64u(raw) };
+      }
+      async function deriveKeys(local, peerB64, pin) {
+        const raw = unb64u(peerB64);
+        if (raw.length !== 65 || raw[0] !== 4) throw new Error("유효하지 않은 P-256 공개키입니다.");
+        const peerPub = await crypto.subtle.importKey("raw", raw, { name: "ECDH", namedCurve: "P-256" }, false, []);
+        const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: peerPub }, local.privateKey, 256));
+        const f = cmp(local.publicKeyRaw, raw) <= 0 ? local.publicKeyRaw : raw;
+        const s = cmp(local.publicKeyRaw, raw) <= 0 ? raw : local.publicKeyRaw;
+        const salt = new Uint8Array(await crypto.subtle.digest("SHA-256", cat(ENC.encode("GG-P2P-SALT-V1|"), f, s, ENC.encode("|"), ENC.encode(String(pin || "").trim()))));
+        const hkdf = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey", "deriveBits"]);
+        const innerKey = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: ENC.encode("GG-P2P-V1-INNER-AES256GCM") }, hkdf, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+        const outerKey = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: ENC.encode("GG-P2P-V1-OUTER-AES256GCM") }, hkdf, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+        const sb = new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info: ENC.encode("GG-P2P-V1-SAS-CODE") }, hkdf, 64));
+        const ab = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        let sas = ""; for (let i = 0; i < 6; i++) { sas += ab[sb[i] % ab.length]; if (i === 2) sas += "-"; }
+        wipe(shared); wipe(salt); wipe(sb);
+        return { innerKey, outerKey, sasCode: sas };
+      }
+      async function enc2(keys, plain, aad) {
+        const iv1 = crypto.getRandomValues(new Uint8Array(IV));
+        const iv2 = crypto.getRandomValues(new Uint8Array(IV));
+        const c1 = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv1, additionalData: ENC.encode("inner|" + aad) }, keys.innerKey, plain));
+        const pkt = cat(iv1, c1);
+        const c2 = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv2, additionalData: ENC.encode("outer|" + aad) }, keys.outerKey, pkt));
+        wipe(pkt); return cat(iv2, c2);
+      }
+      async function dec2(keys, packed, aad) {
+        const iv2 = packed.subarray(0, IV), c2 = packed.subarray(IV);
+        const pkt = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv2, additionalData: ENC.encode("outer|" + aad) }, keys.outerKey, c2));
+        try {
+          const iv1 = pkt.subarray(0, IV), c1 = pkt.subarray(IV);
+          return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv1, additionalData: ENC.encode("inner|" + aad) }, keys.innerKey, c1));
+        } finally { wipe(pkt); }
+      }
+
+      const $ = (id) => document.getElementById(id);
+      const alertMsg = (m, t = "info") => { const el = $("alert"); el.textContent = m; el.className = "alert show " + t; };
+      const setSt = (m, ok = false) => { const el = $("statusPill"); el.textContent = m; el.className = "pill" + (ok ? " ok" : ""); };
+      const safeName = (r) => (String(r || "file").replace(/[/\\:*?"<>|\x00-\x1f]/g, "_").trim() || "file").slice(0, 140);
+      const fmtSz = (n) => n < 1024 ? n + " B" : (n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(2) + " MB");
+
+      let pc = null, dc = null, localKp = null, keys = null, offKp = null, incoming = null, recv = [];
+      function wipeRecv() { recv.forEach((f) => URL.revokeObjectURL(f.url)); recv = []; renderRecv(); }
+      function renderRecv() {
+        const list = $("recvList"); list.textContent = "";
+        for (const f of recv) {
+          const d = document.createElement("div"); d.className = "item";
+          const m = document.createElement("div"); m.className = "item-meta";
+          const n = document.createElement("div"); n.className = "item-name"; n.textContent = f.name;
+          const s = document.createElement("div"); s.className = "item-size"; s.textContent = fmtSz(f.size);
+          m.append(n, s);
+          const b = document.createElement("button"); b.className = "btn btn-primary"; b.style.flex = "0 0 auto"; b.style.padding = "6px 10px"; b.textContent = "저장";
+          b.onclick = () => { const a = document.createElement("a"); a.href = f.url; a.download = f.name; a.click(); };
+          d.append(m, b); list.append(d);
+        }
+      }
+      function resetRt() {
+        try { if (dc) dc.close(); } catch (_) {}
+        try { if (pc) pc.close(); } catch (_) {}
+        pc = dc = localKp = keys = incoming = null;
+        $("ansWrap").classList.add("hidden"); $("sasBox").classList.add("hidden"); $("txCard").classList.add("hidden");
+        $("ansOut").value = ""; setSt("대기 중");
+      }
+      function bindDc(ch) {
+        ch.onopen = () => {
+          setSt("보안 연결됨", true);
+          $("sasCode").textContent = keys ? keys.sasCode : "---";
+          $("sasBox").classList.remove("hidden"); $("txCard").classList.remove("hidden");
+          alertMsg("익명 PC와 이중암호화 채널이 연결되었습니다.", "success");
+        };
+        ch.onclose = () => { setSt("연결 종료"); $("txCard").classList.add("hidden"); };
+        ch.onmessage = async (ev) => {
+          if (!keys || typeof ev.data !== "string") return;
+          try {
+            const c = JSON.parse(ev.data);
+            const p = unb64u(c.payload);
+            if (c.kind === "file_start") {
+              const m = JSON.parse(DEC.decode(await dec2(keys, p, "start|" + c.tid)));
+              if (m.size > MAX_SIZE || m.totalChunks <= 0) return;
+              incoming = { tid: c.tid, name: safeName(m.name), type: m.type || "application/octet-stream", total: m.totalChunks, chunks: new Array(m.totalChunks), got: 0 };
+              $("progWrap").classList.remove("hidden"); $("progLabel").textContent = "수신 중: " + incoming.name;
+            } else if (c.kind === "file_chunk" && incoming && c.tid === incoming.tid) {
+              const plain = await dec2(keys, p, "chunk|" + c.tid + "|" + c.idx);
+              if (!incoming.chunks[c.idx]) incoming.got++;
+              incoming.chunks[c.idx] = plain;
+              const pct = Math.round((incoming.got / incoming.total) * 100);
+              $("progFill").style.width = pct + "%"; $("progLabel").textContent = "수신 중 (" + pct + "%)";
+            } else if (c.kind === "file_end" && incoming && c.tid === incoming.tid) {
+              const v = JSON.parse(DEC.decode(await dec2(keys, p, "end|" + c.tid)));
+              if (!v.done || incoming.got !== incoming.total) throw new Error("조각 누락");
+              const blob = new Blob(incoming.chunks, { type: incoming.type });
+              incoming.chunks.forEach(wipe);
+              recv.unshift({ name: incoming.name, size: blob.size, url: URL.createObjectURL(blob) });
+              incoming = null; renderRecv(); alertMsg("파일 수신 완료!", "success");
+            }
+          } catch (_) { alertMsg("이중암호화 검증 실패(변조 또는 PIN 불일치)", "error"); }
+        };
+      }
+
+      let qrStream = null;
+      let qrTimer = null;
+      function stopQrScan() {
+        if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+        if (qrStream) {
+          qrStream.getTracks().forEach((t) => t.stop());
+          qrStream = null;
+        }
+        $("qrVideo").srcObject = null;
+        $("qrScanWrap").classList.add("hidden");
+      }
+      $("qrStopBtn").onclick = stopQrScan;
+      $("qrScanBtn").onclick = async () => {
+        try {
+          if (!("BarcodeDetector" in window)) {
+            return alertMsg("이 브라우저는 카메라 QR 스캔(BarcodeDetector)을 지원하지 않습니다. Chrome(안드로이드)을 사용하거나 아래에 P2P1:... 코드를 붙여넣어 주세요.", "error");
+          }
+          stopQrScan();
+          qrStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+          const video = $("qrVideo");
+          video.srcObject = qrStream;
+          await video.play();
+          $("qrScanWrap").classList.remove("hidden");
+          alertMsg("PC 화면의 QR 코드를 카메라에 비춰주세요.", "info");
+          const detector = new BarcodeDetector({ formats: ["qr_code"] });
+          qrTimer = setInterval(async () => {
+            if (!qrStream || video.readyState < 2) return;
+            try {
+              const codes = await detector.detect(video);
+              for (const c of codes) {
+                const val = (c.rawValue || "").trim();
+                if (val.startsWith("P2P1:")) {
+                  stopQrScan();
+                  $("offerIn").value = val;
+                  alertMsg("QR 스캔 완료! 연결 응답을 생성합니다...", "success");
+                  $("makeAnsBtn").click();
+                  return;
+                }
+              }
+            } catch (_e) {}
+          }, 250);
+        } catch (err) {
+          stopQrScan();
+          alertMsg("카메라 접근 실패: " + (err && err.message ? err.message : "권한을 허용해 주세요."), "error");
+        }
+      };
+
+      $("makeAnsBtn").onclick = async () => {
+        try {
+          const raw = $("offerIn").value.trim();
+          if (!raw.startsWith("P2P1:")) throw new Error("먼저 [PC QR 코드 스캔]을 누르거나 올바른 P2P1 연결 코드를 입력해 주세요.");
+          const offer = JSON.parse(DEC.decode(unb64u(raw.slice(5))));
+          if (offer.type !== "offer" || !offer.sdp || !offer.pub) throw new Error("연결 코드 손상");
+          resetRt();
+          localKp = await genKey();
+          keys = await deriveKeys(localKp, offer.pub, $("pinRt").value);
+          pc = new RTCPeerConnection({ iceServers: $("useStun").checked ? [{ urls: "stun:stun.l.google.com:19302" }] : [] });
+          pc.ondatachannel = (e) => { dc = e.channel; bindDc(dc); };
+          await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          await new Promise((r) => {
+            if (pc.iceGatheringState === "complete") return r();
+            const t = setTimeout(r, 4000);
+            pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); r(); } });
+          });
+          const ansCode = "P2P1:" + b64u(ENC.encode(JSON.stringify({ type: "answer", sdp: pc.localDescription.sdp, pub: localKp.publicKeyB64 })));
+          $("ansOut").value = ansCode;
+          $("sasCode").textContent = keys.sasCode; $("sasBox").classList.remove("hidden");
+          $("ansWrap").classList.remove("hidden");
+          setSt("PC 입력 대기");
+          alertMsg("응답 코드 생성 완료! 복사해서 PC에 붙여넣어 주세요.", "info");
+        } catch (err) { alertMsg("실패: " + err.message, "error"); }
+      };
+      $("copyAnsBtn").onclick = async () => { try { await navigator.clipboard.writeText($("ansOut").value); alertMsg("복사 완료", "success"); } catch (_) { $("ansOut").select(); } };
+      $("resetBtn").onclick = () => { resetRt(); alertMsg("세션 파기 완료", "info"); };
+      $("pickSendBtn").onclick = () => $("sendFile").click();
+      $("sendFile").onchange = async (e) => {
+        const f = e.target.files[0]; e.target.value = "";
+        if (!f || !dc || dc.readyState !== "open" || !keys) return;
+        if (f.size > MAX_SIZE) return alertMsg("최대 100MB 제한", "error");
+        const buf = new Uint8Array(await f.arrayBuffer());
+        const tid = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        const total = Math.max(1, Math.ceil(buf.length / CHUNK));
+        dc.send(JSON.stringify({ kind: "file_start", tid, payload: b64u(await enc2(keys, ENC.encode(JSON.stringify({ name: f.name, type: f.type, size: buf.length, totalChunks: total })), "start|" + tid)) }));
+        $("progWrap").classList.remove("hidden");
+        for (let i = 0; i < total; i++) {
+          const sl = buf.subarray(i * CHUNK, Math.min((i + 1) * CHUNK, buf.length));
+          const enc = await enc2(keys, sl, "chunk|" + tid + "|" + i);
+          while (dc.bufferedAmount > 1048576) await new Promise((r) => setTimeout(r, 25));
+          dc.send(JSON.stringify({ kind: "file_chunk", tid, idx: i, payload: b64u(enc) }));
+          const pct = Math.round(((i + 1) / total) * 100);
+          $("progFill").style.width = pct + "%"; $("progLabel").textContent = "전송 중 (" + pct + "%)";
+        }
+        dc.send(JSON.stringify({ kind: "file_end", tid, payload: b64u(await enc2(keys, ENC.encode(JSON.stringify({ done: true, totalChunks: total })), "end|" + tid)) }));
+        wipe(buf); alertMsg("전송 완료: " + f.name, "success");
+      };
+      $("wipeBtn").onclick = () => { wipeRecv(); alertMsg("수신 메모리 파기 완료", "info"); };
+
+      async function regenOff() { offKp = await genKey(); $("mobPub").value = offKp.publicKeyB64; }
+      $("regenOffBtn").onclick = regenOff;
+      $("copyMobPubBtn").onclick = async () => { try { await navigator.clipboard.writeText($("mobPub").value); alertMsg("공개키 복사 완료", "success"); } catch (_) { $("mobPub").select(); } };
+      $("offEncBtn").onclick = () => $("offEncFile").click();
+      $("offEncFile").onchange = async (e) => {
+        const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+        try {
+          const pub = $("pcPubIn").value.trim(); if (!pub) throw new Error("PC 공개키를 입력해 주세요.");
+          const ep = await genKey(); const k = await deriveKeys(ep, pub, $("pinOff").value);
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          const env = {
+            fmt: "GG-P2P-ENC-V1", alg: "ECDH-P256+HKDF-SHA256+DOUBLE-AES-256-GCM", epk: ep.publicKeyB64, sas: k.sasCode,
+            meta: b64u(await enc2(k, ENC.encode(JSON.stringify({ name: f.name, type: f.type, size: bytes.length })), "env-meta")),
+            data: b64u(await enc2(k, bytes, "env-data"))
+          };
+          wipe(bytes);
+          const url = URL.createObjectURL(new Blob([JSON.stringify(env)], { type: "application/json" }));
+          const a = document.createElement("a"); a.href = url; a.download = safeName(f.name) + ".ggp2p"; a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          alertMsg("암호화 완료 (검증코드: " + k.sasCode + ")", "success");
+        } catch (err) { alertMsg("암호화 실패: " + err.message, "error"); }
+      };
+      $("offDecBtn").onclick = () => $("offDecFile").click();
+      $("offDecFile").onchange = async (e) => {
+        const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+        try {
+          const env = JSON.parse(await f.text());
+          const k = await deriveKeys(offKp, env.epk, $("pinOff").value);
+          const meta = JSON.parse(DEC.decode(await dec2(k, unb64u(env.meta), "env-meta")));
+          const data = await dec2(k, unb64u(env.data), "env-data");
+          const url = URL.createObjectURL(new Blob([data], { type: meta.type || "application/octet-stream" }));
+          wipe(data);
+          const a = document.createElement("a"); a.href = url; a.download = safeName(meta.name); a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          alertMsg("복호화 완료: " + meta.name, "success");
+        } catch (err) { alertMsg("복호화 실패: 공개키/PIN을 확인하세요.", "error"); }
+      };
+      $("tabRt").onclick = () => { $("tabRt").classList.add("active"); $("tabOff").classList.remove("active"); $("panelRt").classList.remove("hidden"); $("panelOff").classList.add("hidden"); };
+      $("tabOff").onclick = () => { $("tabOff").classList.add("active"); $("tabRt").classList.remove("active"); $("panelOff").classList.remove("hidden"); $("panelRt").classList.add("hidden"); };
+      regenOff();
+    })();
+  </script>
+</body>
+</html>
