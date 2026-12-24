@@ -79,7 +79,7 @@
           <input id="pinRt" type="password" placeholder="비워두면 ECDH만으로 키 유도">
         </div>
         <label style="display:flex;align-items:center;gap:6px;font-weight:600;color:#475569;">
-          <input id="useStun" type="checkbox"> 다른 네트워크용 STUN 허용
+          <input id="useStun" type="checkbox" checked> 다른 네트워크용 STUN 허용
         </label>
         <div class="btn-row">
           <button id="qrScanBtn" class="btn btn-primary" type="button">📷 PC QR 코드 스캔</button>
@@ -332,6 +332,15 @@
           const scanCtx = scanCanvas.getContext("2d", { willReadFrequently: true });
           const handleQrValue = (raw) => {
             const val = (raw || "").trim();
+            try {
+              const u = new URL(val);
+              const r = u.searchParams.get("r");
+              if (r) {
+                stopQrScan();
+                connectViaRoom(r);
+                return true;
+              }
+            } catch (_e) {}
             if (val.startsWith("P2P1:") || val.startsWith("P2P2:")) {
               stopQrScan();
               $("offerIn").value = val;
@@ -368,37 +377,68 @@
         }
       };
 
+      const FB_BASE_URL = "https://oneclick-p2p-default-rtdb.asia-southeast1.firebasedatabase.app";
+      async function createAnswerFromOffer(raw) {
+        if (!raw.startsWith("P2P1:") && !raw.startsWith("P2P2:")) throw new Error("먼저 [PC QR 코드 스캔]을 누르거나 올바른 P2P 연결 코드를 입력해 주세요.");
+        let offerBytes;
+        if (raw.startsWith("P2P2:")) {
+          if (typeof DecompressionStream !== "function") throw new Error("이 브라우저는 압축된 연결 코드(P2P2:)를 지원하지 않습니다.");
+          const ds = new DecompressionStream("deflate-raw");
+          const writer = ds.writable.getWriter();
+          writer.write(unb64u(raw.slice(5)));
+          writer.close();
+          offerBytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+        } else {
+          offerBytes = unb64u(raw.slice(5));
+        }
+        const offer = JSON.parse(DEC.decode(offerBytes));
+        if (offer.type !== "offer" || !offer.sdp || !offer.pub) throw new Error("연결 코드 손상");
+        resetRt();
+        localKp = await genKey();
+        keys = await deriveKeys(localKp, offer.pub, $("pinRt").value);
+        pc = new RTCPeerConnection({ iceServers: $("useStun").checked ? [{ urls: "stun:stun.l.google.com:19302" }] : [] });
+        pc.ondatachannel = (e) => { dc = e.channel; bindDc(dc); };
+        await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+        const ans = await pc.createAnswer();
+        await pc.setLocalDescription(ans);
+        await new Promise((r) => {
+          if (pc.iceGatheringState === "complete") return r();
+          const t = setTimeout(r, 4000);
+          pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); r(); } });
+        });
+        return "P2P1:" + b64u(ENC.encode(JSON.stringify({ type: "answer", sdp: pc.localDescription.sdp, pub: localKp.publicKeyB64 })));
+      }
+
+      async function connectViaRoom(roomId) {
+        try {
+          setSt("연결 중...");
+          alertMsg("PC 연결 정보를 불러오는 중...", "info");
+          const res = await fetch(FB_BASE_URL + "/sessions/" + encodeURIComponent(roomId) + "/offer.json");
+          if (!res.ok) throw new Error("연결 정보를 가져오지 못했습니다 (" + res.status + ").");
+          const offerCode = await res.json();
+          if (typeof offerCode !== "string" || (!offerCode.startsWith("P2P1:") && !offerCode.startsWith("P2P2:"))) {
+            throw new Error("만료되었거나 유효하지 않은 QR 세션입니다. PC에서 새 QR을 생성해 주세요.");
+          }
+          $("offerIn").value = offerCode;
+          const ansCode = await createAnswerFromOffer(offerCode);
+          const putRes = await fetch(FB_BASE_URL + "/sessions/" + encodeURIComponent(roomId) + "/answer.json", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(ansCode)
+          });
+          if (!putRes.ok) throw new Error("자동 연결 응답 전송 실패 (" + putRes.status + ").");
+          setSt("PC 자동 연결 중...");
+          alertMsg("자동 연결 신호를 보냈습니다. 잠시 후 파일 전송 화면이 열립니다...", "info");
+        } catch (err) {
+          setSt("대기 중");
+          alertMsg("자동 연결 실패: " + (err && err.message ? err.message : "오류"), "error");
+        }
+      }
+
       $("makeAnsBtn").onclick = async () => {
         try {
           const raw = $("offerIn").value.trim();
-          if (!raw.startsWith("P2P1:") && !raw.startsWith("P2P2:")) throw new Error("먼저 [PC QR 코드 스캔]을 누르거나 올바른 P2P 연결 코드를 입력해 주세요.");
-          let offerBytes;
-          if (raw.startsWith("P2P2:")) {
-            if (typeof DecompressionStream !== "function") throw new Error("이 브라우저는 압축된 연결 코드(P2P2:)를 지원하지 않습니다.");
-            const ds = new DecompressionStream("deflate-raw");
-            const writer = ds.writable.getWriter();
-            writer.write(unb64u(raw.slice(5)));
-            writer.close();
-            offerBytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
-          } else {
-            offerBytes = unb64u(raw.slice(5));
-          }
-          const offer = JSON.parse(DEC.decode(offerBytes));
-          if (offer.type !== "offer" || !offer.sdp || !offer.pub) throw new Error("연결 코드 손상");
-          resetRt();
-          localKp = await genKey();
-          keys = await deriveKeys(localKp, offer.pub, $("pinRt").value);
-          pc = new RTCPeerConnection({ iceServers: $("useStun").checked ? [{ urls: "stun:stun.l.google.com:19302" }] : [] });
-          pc.ondatachannel = (e) => { dc = e.channel; bindDc(dc); };
-          await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
-          const ans = await pc.createAnswer();
-          await pc.setLocalDescription(ans);
-          await new Promise((r) => {
-            if (pc.iceGatheringState === "complete") return r();
-            const t = setTimeout(r, 4000);
-            pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); r(); } });
-          });
-          const ansCode = "P2P1:" + b64u(ENC.encode(JSON.stringify({ type: "answer", sdp: pc.localDescription.sdp, pub: localKp.publicKeyB64 })));
+          const ansCode = await createAnswerFromOffer(raw);
           $("ansOut").value = ansCode;
           $("sasCode").textContent = keys.sasCode; $("sasBox").classList.remove("hidden");
           $("ansWrap").classList.remove("hidden");
@@ -471,6 +511,11 @@
       $("tabRt").onclick = () => { $("tabRt").classList.add("active"); $("tabOff").classList.remove("active"); $("panelRt").classList.remove("hidden"); $("panelOff").classList.add("hidden"); };
       $("tabOff").onclick = () => { $("tabOff").classList.add("active"); $("tabRt").classList.remove("active"); $("panelOff").classList.remove("hidden"); $("panelRt").classList.add("hidden"); };
       regenOff();
+      const autoRoom = new URLSearchParams(location.search).get("r");
+      if (autoRoom) {
+        try { history.replaceState(null, "", location.pathname); } catch (_e) {}
+        connectViaRoom(autoRoom);
+      }
     })();
   </script>
 </body>
