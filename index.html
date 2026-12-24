@@ -332,7 +332,7 @@
           const scanCtx = scanCanvas.getContext("2d", { willReadFrequently: true });
           const handleQrValue = (raw) => {
             const val = (raw || "").trim();
-            if (val.startsWith("P2P1:")) {
+            if (val.startsWith("P2P1:") || val.startsWith("P2P2:")) {
               stopQrScan();
               $("offerIn").value = val;
               alertMsg("QR 스캔 완료! 연결 응답을 생성합니다...", "success");
@@ -371,8 +371,19 @@
       $("makeAnsBtn").onclick = async () => {
         try {
           const raw = $("offerIn").value.trim();
-          if (!raw.startsWith("P2P1:")) throw new Error("먼저 [PC QR 코드 스캔]을 누르거나 올바른 P2P1 연결 코드를 입력해 주세요.");
-          const offer = JSON.parse(DEC.decode(unb64u(raw.slice(5))));
+          if (!raw.startsWith("P2P1:") && !raw.startsWith("P2P2:")) throw new Error("먼저 [PC QR 코드 스캔]을 누르거나 올바른 P2P 연결 코드를 입력해 주세요.");
+          let offerBytes;
+          if (raw.startsWith("P2P2:")) {
+            if (typeof DecompressionStream !== "function") throw new Error("이 브라우저는 압축된 연결 코드(P2P2:)를 지원하지 않습니다.");
+            const ds = new DecompressionStream("deflate-raw");
+            const writer = ds.writable.getWriter();
+            writer.write(unb64u(raw.slice(5)));
+            writer.close();
+            offerBytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+          } else {
+            offerBytes = unb64u(raw.slice(5));
+          }
+          const offer = JSON.parse(DEC.decode(offerBytes));
           if (offer.type !== "offer" || !offer.sdp || !offer.pub) throw new Error("연결 코드 손상");
           resetRt();
           localKp = await genKey();
