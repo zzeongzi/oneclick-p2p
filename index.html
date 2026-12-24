@@ -55,32 +55,15 @@
   <div class="wrap">
     <div class="head">
       <div>
-        <h1>모바일 P2P 보안 전송</h1>
-        <small>ECDH P-256 + AES-256-GCM 이중암호화</small>
+        <h1>모바일 파일 전송</h1>
       </div>
       <span id="statusPill" class="pill">대기 중</span>
     </div>
 
-    <div class="banner">
-      기기 정보 비공개: 모델명·OS·전화번호·IP·User-Agent를 절대 전송하지 않습니다.
-    </div>
     <div id="alert" class="alert"></div>
-
-    <div class="tabs hidden">
-      <button id="tabRt" class="tab active" type="button">실시간 P2P</button>
-      <button id="tabOff" class="tab" type="button">암호화 파일 (.ggp2p)</button>
-    </div>
 
     <div id="panelRt">
       <div class="card">
-        <h2>1단계 · PC 연결 코드로 응답 생성</h2>
-        <div>
-          <label for="pinRt">선택 보안 PIN (PC와 동일 입력 시 추가 바인딩)</label>
-          <input id="pinRt" type="password" placeholder="비워두면 ECDH만으로 키 유도">
-        </div>
-        <label style="display:flex;align-items:center;gap:6px;font-weight:600;color:#475569;">
-          <input id="useStun" type="checkbox" checked> 다른 네트워크용 STUN 허용
-        </label>
         <div class="btn-row">
           <button id="qrScanBtn" class="btn btn-primary" type="button">📷 PC QR 코드 스캔</button>
           <button id="resetBtn" class="btn btn-ghost" type="button">초기화</button>
@@ -89,68 +72,47 @@
           <video id="qrVideo" playsinline autoplay muted style="width:100%;max-height:280px;display:block;object-fit:cover;"></video>
           <button id="qrStopBtn" type="button" class="btn btn-danger" style="position:absolute;bottom:10px;right:10px;padding:6px 12px;font-size:12px;flex:none;">스캔 중지</button>
         </div>
-        <div>
-          <label for="offerIn">① QR 스캔 시 자동 입력됩니다 (수동 붙여넣기 가능)</label>
-          <textarea id="offerIn" placeholder="QR 스캔 또는 PC의 P2P1:... 코드 붙여넣기" style="min-height:56px;"></textarea>
-        </div>
-        <div class="btn-row">
-          <button id="makeAnsBtn" class="btn btn-ghost" type="button">수동 연결하기</button>
-        </div>
-        <div id="ansWrap" class="hidden">
-          <label for="ansOut">② 아래 응답 코드를 PC에 붙여넣으세요</label>
-          <textarea id="ansOut" readonly></textarea>
-          <div class="btn-row" style="margin-top:6px;">
-            <button id="copyAnsBtn" class="btn btn-ghost" type="button">응답 코드 복사</button>
-          </div>
-        </div>
-        <div id="sasBox" class="sas hidden">
-          <div><strong>익명 PC와 연결됨</strong><small>양쪽 코드 일치 여부 확인</small></div>
-          <span id="sasCode" class="sas-code">---</span>
+        <div id="sasBox" class="sas hidden" style="justify-content:center;">
+          <strong style="font-size:15px;">연결 완료</strong>
+          <span id="sasCode" class="hidden">---</span>
         </div>
       </div>
 
       <div id="txCard" class="card hidden" style="margin-top:10px;">
-        <h2>2단계 · 파일 송수신</h2>
-        <button id="pickSendBtn" class="btn btn-primary" type="button">파일 선택 후 이중암호화 전송</button>
+        <h2>파일 전송</h2>
+        <button id="pickSendBtn" class="btn btn-primary" type="button">파일 선택 및 전송</button>
         <input id="sendFile" type="file" class="hidden">
         <div id="progWrap" class="hidden">
           <div class="progress"><div id="progFill"></div></div>
           <small id="progLabel"></small>
         </div>
         <div id="recvList"></div>
-        <button id="wipeBtn" class="btn btn-danger" type="button">수신 파일 메모리 즉시 파기</button>
+        <button id="wipeBtn" class="btn btn-danger" type="button">수신 파일 삭제</button>
       </div>
     </div>
 
-    <div id="panelOff" class="hidden">
-      <div class="card">
-        <h2>오프라인 / 방화벽 대체 (.ggp2p)</h2>
-        <div>
-          <label for="pinOff">선택 보안 PIN (PC와 동일 입력)</label>
-          <input id="pinOff" type="password" placeholder="선택 입력">
-        </div>
-        <div>
-          <label for="mobPub">내 모바일 1회용 수신 공개키</label>
-          <textarea id="mobPub" readonly></textarea>
-          <div class="btn-row" style="margin-top:6px;">
-            <button id="regenOffBtn" class="btn btn-ghost" type="button">새 공개키</button>
-            <button id="copyMobPubBtn" class="btn btn-ghost" type="button">복사</button>
-          </div>
-        </div>
+    <!-- 스크립트 호환용 숨김 요소 -->
+    <div class="hidden" aria-hidden="true">
+      <button id="tabRt" class="tab active" type="button"></button>
+      <button id="tabOff" class="tab" type="button"></button>
+      <input id="pinRt" type="password" value="">
+      <input id="useStun" type="checkbox" checked>
+      <textarea id="offerIn"></textarea>
+      <button id="makeAnsBtn" type="button"></button>
+      <div id="ansWrap" class="hidden">
+        <textarea id="ansOut" readonly></textarea>
+        <button id="copyAnsBtn" type="button"></button>
       </div>
-      <div class="card" style="margin-top:10px;">
-        <h2>PC로 보낼 파일 암호화 (.ggp2p)</h2>
-        <div>
-          <label for="pcPubIn">PC 수신 공개키 붙여넣기</label>
-          <textarea id="pcPubIn" placeholder="PC 창의 공개키 입력"></textarea>
-        </div>
-        <button id="offEncBtn" class="btn btn-primary" type="button">파일 선택 후 이중암호화</button>
-        <input id="offEncFile" type="file" class="hidden">
-      </div>
-      <div class="card" style="margin-top:10px;">
-        <h2>PC에서 받은 .ggp2p 복호화</h2>
-        <button id="offDecBtn" class="btn btn-primary" type="button">.ggp2p 파일 선택 후 복호화</button>
-        <input id="offDecFile" type="file" accept=".ggp2p,.json" class="hidden">
+      <div id="panelOff" class="hidden">
+        <input id="pinOff" type="password">
+        <textarea id="mobPub" readonly></textarea>
+        <button id="regenOffBtn" type="button"></button>
+        <button id="copyMobPubBtn" type="button"></button>
+        <textarea id="pcPubIn"></textarea>
+        <button id="offEncBtn" type="button"></button>
+        <input id="offEncFile" type="file">
+        <button id="offDecBtn" type="button"></button>
+        <input id="offDecFile" type="file" accept=".ggp2p,.json">
       </div>
     </div>
   </div>
