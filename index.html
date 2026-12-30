@@ -120,12 +120,19 @@
   <script>
     (() => {
       "use strict";
-      const IV = 12, CHUNK = 32 * 1024, MAX_SIZE = 100 * 1024 * 1024, MAX_RELAY_SIZE = 10 * 1024 * 1024;
-      const RELAY_FALLBACK_DELAY_MS = 7000, RELAY_POLL_INTERVAL_MS = 350, RELAY_READY_POLL_MS = 1000;
+      const IV = 12;
+      const DIRECT_CHUNK_SIZE = 64 * 1024;
+      const RELAY_CHUNK_SIZE = 512 * 1024;
+      const DIRECT_PIPELINE_BATCH = 4;
+      const RELAY_CONCURRENCY = 4;
+      const MAX_BUFFER_HIGH = 1024 * 1024;
+      const BUFFER_LOW_THRESHOLD = 256 * 1024;
+      const MAX_SIZE = 100 * 1024 * 1024, MAX_RELAY_SIZE = 30 * 1024 * 1024;
+      const ICE_GATHER_TIMEOUT_MS = 2000, ICE_CANDIDATE_GRACE_MS = 400;
+      const RELAY_FALLBACK_DELAY_MS = 3000, RELAY_POLL_INTERVAL_MS = 150, RELAY_READY_POLL_MS = 350;
       const DEFAULT_ICE_SERVERS = [
         { urls: "stun:stun.l.google.com:19302" },
         { urls: "stun:stun1.l.google.com:19302" },
-        { urls: "stun:stun2.l.google.com:19302" },
         { urls: "stun:stun.cloudflare.com:3478" }
       ];
       const ENC = new TextEncoder(), DEC = new TextDecoder();
@@ -198,9 +205,48 @@
       const setSt = (m, ok = false) => { const el = $("statusPill"); el.textContent = m; el.className = "pill" + (ok ? " ok" : ""); };
       const safeName = (r) => (String(r || "file").replace(/[/\\:*?"<>|\x00-\x1f]/g, "_").trim() || "file").slice(0, 140);
       const fmtSz = (n) => n < 1024 ? n + " B" : (n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(2) + " MB");
+      const fmtElapsed = (ms) => (Math.max(0, ms) / 1000).toFixed(1) + "초";
+      const fmtSpeed = (bytes, ms) => {
+        const bps = Math.max(0, bytes) / Math.max(0.05, ms / 1000);
+        return bps >= 1048576 ? (bps / 1048576).toFixed(1) + " MB/s" : (bps / 1024).toFixed(0) + " KB/s";
+      };
+
+      const encBinChunk = (tid, idx, encBytes) => {
+        const tidBytes = ENC.encode(tid);
+        const frame = new Uint8Array(10 + tidBytes.length + encBytes.length);
+        frame[0] = 0x47; frame[1] = 0x47; frame[2] = 0x43; frame[3] = 0x48;
+        const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+        dv.setUint32(4, idx, false);
+        dv.setUint16(8, tidBytes.length, false);
+        frame.set(tidBytes, 10);
+        frame.set(encBytes, 10 + tidBytes.length);
+        return frame;
+      };
+      const decBinChunk = (buf) => {
+        const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+        if (u8.byteLength < 10) return null;
+        if (u8[0] !== 0x47 || u8[1] !== 0x47 || u8[2] !== 0x43 || u8[3] !== 0x48) return null;
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const idx = dv.getUint32(4, false);
+        const tidLen = dv.getUint16(8, false);
+        if (10 + tidLen > u8.byteLength) return null;
+        return { tid: DEC.decode(u8.subarray(10, 10 + tidLen)), idx, payload: u8.subarray(10 + tidLen) };
+      };
 
       let pc = null, dc = null, localKp = null, keys = null, offKp = null, incoming = null, recv = [];
+      let pendingIncomingEvents = [], recvTimer = null, sendTimer = null;
       let activeRoomId = null, relayFallbackTimer = null, relayReadyPollTimer = null, relayChannel = null, relayActive = false, isSending = false;
+
+      const stopRecvTimer = () => { if (recvTimer) { clearInterval(recvTimer); recvTimer = null; } };
+      const stopSendTimer = () => { if (sendTimer) { clearInterval(sendTimer); sendTimer = null; } };
+      const updateRecvUI = () => {
+        if (!incoming) return;
+        const pct = Math.round((incoming.got / incoming.total) * 100);
+        const el = performance.now() - incoming.startedAt;
+        $("progFill").style.width = pct + "%";
+        $("progLabel").textContent = "수신 중: " + incoming.name + " · " + pct + "% · " + fmtElapsed(el) + " (" + fmtSpeed(incoming.gotBytes, el) + ")";
+      };
+      const startRecvTimer = () => { stopRecvTimer(); recvTimer = setInterval(updateRecvUI, 100); };
 
       function clearRelayTimers() {
         if (relayFallbackTimer) { clearTimeout(relayFallbackTimer); relayFallbackTimer = null; }
@@ -218,14 +264,15 @@
       function getActiveChannel() {
         return (relayActive && relayChannel && relayChannel.readyState === "open") ? relayChannel : dc;
       }
-      function wipeRecv() { recv.forEach((f) => URL.revokeObjectURL(f.url)); recv = []; renderRecv(); }
+      function wipeRecv() { stopRecvTimer(); recv.forEach((f) => URL.revokeObjectURL(f.url)); recv = []; renderRecv(); }
       function renderRecv() {
         const list = $("recvList"); list.textContent = "";
         for (const f of recv) {
           const d = document.createElement("div"); d.className = "item";
           const m = document.createElement("div"); m.className = "item-meta";
           const n = document.createElement("div"); n.className = "item-name"; n.textContent = f.name;
-          const s = document.createElement("div"); s.className = "item-size"; s.textContent = fmtSz(f.size);
+          const s = document.createElement("div"); s.className = "item-size";
+          s.textContent = f.elapsedMs ? (fmtSz(f.size) + " · " + fmtElapsed(f.elapsedMs) + " · 이중복호화 완료") : fmtSz(f.size);
           m.append(n, s);
           const b = document.createElement("button"); b.className = "btn btn-primary"; b.style.flex = "0 0 auto"; b.style.padding = "6px 10px"; b.textContent = "저장";
           b.onclick = () => {
@@ -241,6 +288,8 @@
         }
       }
       function resetRt(keepRoom = false) {
+        stopRecvTimer();
+        stopSendTimer();
         stopRelay();
         try { if (dc) dc.close(); } catch (_) {}
         try { if (pc) pc.close(); } catch (_) {}
@@ -248,6 +297,7 @@
           incoming.chunks.forEach((c) => { if (c) wipe(c); });
         }
         pc = dc = localKp = keys = incoming = null;
+        pendingIncomingEvents = [];
         isSending = false;
         $("pickSendBtn").disabled = false;
         if (!keepRoom) activeRoomId = null;
@@ -255,37 +305,98 @@
         $("progWrap").classList.add("hidden");
         $("ansOut").value = ""; setSt("대기 중");
       }
+      function finalizeIncomingIfReady() {
+        if (!incoming || !incoming.endVerified) return;
+        if (incoming.got !== incoming.total) return;
+        const fin = incoming;
+        incoming = null;
+        stopRecvTimer();
+        const elapsedMs = performance.now() - fin.startedAt;
+        const blob = new Blob(fin.chunks, { type: fin.type });
+        fin.chunks.forEach((c) => { if (c) wipe(c); });
+        recv.unshift({ name: fin.name, size: blob.size, elapsedMs, url: URL.createObjectURL(blob) });
+        $("progFill").style.width = "100%";
+        $("progLabel").textContent = "수신 완료: " + fin.name + " (" + fmtSz(blob.size) + " · " + fmtElapsed(elapsedMs) + " · " + fmtSpeed(blob.size, elapsedMs) + ")";
+        renderRecv();
+        alertMsg("파일 수신 완료: " + fin.name + " (" + fmtSz(blob.size) + " · " + fmtElapsed(elapsedMs) + " · " + fmtSpeed(blob.size, elapsedMs) + ")", "success");
+      }
+      async function handleDecodedChunk(tid, idx, packed) {
+        if (!incoming || String(tid) !== incoming.tid) return;
+        const ci = Number(idx);
+        if (!Number.isInteger(ci) || ci < 0 || ci >= incoming.total) return;
+        const plain = await dec2(keys, packed, "chunk|" + incoming.tid + "|" + ci);
+        if (!incoming || String(tid) !== incoming.tid) { wipe(plain); return; }
+        if (!incoming.chunks[ci]) {
+          incoming.got++;
+          incoming.gotBytes += plain.byteLength;
+        }
+        incoming.chunks[ci] = plain;
+        updateRecvUI();
+        finalizeIncomingIfReady();
+      }
       async function handleIncomingMessage(ev) {
-        if (!keys || typeof ev.data !== "string") return;
+        if (!keys) return;
         try {
-          const c = JSON.parse(ev.data);
+          const data = ev.data;
+          if (data instanceof Blob) {
+            await handleIncomingMessage({ data: await data.arrayBuffer() });
+            return;
+          }
+          if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+            const frame = decBinChunk(data instanceof ArrayBuffer ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+            if (!frame) return;
+            if (!incoming) { pendingIncomingEvents.push({ data }); return; }
+            await handleDecodedChunk(frame.tid, frame.idx, frame.payload);
+            return;
+          }
+          if (typeof data !== "string") return;
+          const c = JSON.parse(data);
           const p = unb64u(c.payload);
           if (c.kind === "file_start") {
             const m = JSON.parse(DEC.decode(await dec2(keys, p, "start|" + c.tid)));
             if (m.size > MAX_SIZE || m.totalChunks <= 0) return;
+            stopRecvTimer();
             if (incoming && Array.isArray(incoming.chunks)) {
               incoming.chunks.forEach((ch) => { if (ch) wipe(ch); });
             }
-            incoming = { tid: c.tid, name: safeName(m.name), type: m.type || "application/octet-stream", total: m.totalChunks, chunks: new Array(m.totalChunks), got: 0 };
-            $("progWrap").classList.remove("hidden"); $("progFill").style.width = "0%"; $("progLabel").textContent = "수신 중: " + incoming.name;
-          } else if (c.kind === "file_chunk" && incoming && c.tid === incoming.tid) {
-            const plain = await dec2(keys, p, "chunk|" + c.tid + "|" + c.idx);
-            if (!incoming.chunks[c.idx]) incoming.got++;
-            incoming.chunks[c.idx] = plain;
-            const pct = Math.round((incoming.got / incoming.total) * 100);
-            $("progFill").style.width = pct + "%"; $("progLabel").textContent = "수신 중 (" + pct + "%)";
-          } else if (c.kind === "file_end" && incoming && c.tid === incoming.tid) {
+            incoming = {
+              tid: String(c.tid),
+              name: safeName(m.name),
+              type: m.type || "application/octet-stream",
+              total: m.totalChunks,
+              chunks: new Array(m.totalChunks),
+              got: 0,
+              gotBytes: 0,
+              startedAt: performance.now(),
+              endVerified: false
+            };
+            $("progWrap").classList.remove("hidden"); $("progFill").style.width = "0%";
+            $("progLabel").textContent = "수신 중: " + incoming.name + " · 0% · 0.0초";
+            startRecvTimer();
+            if (pendingIncomingEvents.length > 0) {
+              const queued = pendingIncomingEvents;
+              pendingIncomingEvents = [];
+              for (const q of queued) await handleIncomingMessage(q);
+            }
+          } else if (c.kind === "file_chunk") {
+            if (!incoming) { pendingIncomingEvents.push({ data }); return; }
+            await handleDecodedChunk(c.tid, c.idx, p);
+          } else if (c.kind === "file_end") {
+            if (!incoming) { pendingIncomingEvents.push({ data }); return; }
+            if (String(c.tid) !== incoming.tid) return;
             const v = JSON.parse(DEC.decode(await dec2(keys, p, "end|" + c.tid)));
-            if (!v.done || incoming.got !== incoming.total) throw new Error("조각 누락");
-            const blob = new Blob(incoming.chunks, { type: incoming.type });
-            incoming.chunks.forEach(wipe);
-            recv.unshift({ name: incoming.name, size: blob.size, url: URL.createObjectURL(blob) });
-            incoming = null; $("progFill").style.width = "100%"; $("progLabel").textContent = "수신 완료";
-            renderRecv(); alertMsg("파일 수신 완료!", "success");
+            if (!v.done) throw new Error("종료 검증 실패");
+            incoming.endVerified = true;
+            finalizeIncomingIfReady();
           }
-        } catch (_) { alertMsg("이중암호화 검증 실패(변조 또는 PIN 불일치)", "error"); }
+        } catch (_) {
+          stopRecvTimer();
+          alertMsg("이중암호화 검증 실패(변조 또는 PIN 불일치)", "error");
+        }
       }
       function bindDc(ch) {
+        ch.binaryType = "arraybuffer";
+        try { ch.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD; } catch (_) {}
         ch.onopen = () => {
           clearRelayTimers();
           if (relayActive) {
@@ -300,6 +411,7 @@
         };
         ch.onclose = () => {
           if (relayActive) return;
+          stopRecvTimer();
           setSt("연결 종료");
           $("txCard").classList.add("hidden");
         };
@@ -398,9 +510,12 @@
       const FB_BASE_URL = "https://oneclick-p2p-default-rtdb.asia-southeast1.firebasedatabase.app";
 
       function createRelayChannel(roomId, sendSubPath, recvSubPath, onMessage) {
-        let closed = false, sendSeq = 0, recvSeq = 0, pendingBytes = 0, sendChain = Promise.resolve(), pollTimer = null, pollBusy = false;
-        const sendOne = async (jsonStr, payloadBytes) => {
-          const seq = sendSeq++;
+        let closed = false, sendSeq = 0, recvSeq = 0, pendingBytes = 0, pollTimer = null, pollBusy = false, activeRecvHint = false;
+        const processedSeqs = new Set(), inFlightSeqs = new Set();
+        const putSlot = async (seq, jsonStr) => {
+          const str = String(jsonStr);
+          const payloadBytes = str.length;
+          pendingBytes += payloadBytes;
           const url = FB_BASE_URL + "/sessions/" + encodeURIComponent(roomId) + "/" + sendSubPath + "/" + seq + ".json";
           try {
             let lastErr = null;
@@ -410,13 +525,13 @@
                 const res = await fetch(url, {
                   method: "PUT",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ d: jsonStr })
+                  body: JSON.stringify({ d: str })
                 });
                 if (!res.ok) throw new Error("HTTP " + res.status);
                 return;
               } catch (err) {
                 lastErr = err;
-                await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+                await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
               }
             }
             throw lastErr || new Error("릴레이 전송 실패");
@@ -424,28 +539,54 @@
             pendingBytes = Math.max(0, pendingBytes - payloadBytes);
           }
         };
+        const advanceRecvSeq = () => {
+          while (processedSeqs.has(recvSeq)) {
+            processedSeqs.delete(recvSeq);
+            recvSeq += 1;
+          }
+        };
+        const fetchSlot = async (seq) => {
+          if (closed || inFlightSeqs.has(seq) || processedSeqs.has(seq)) return false;
+          inFlightSeqs.add(seq);
+          const slotUrl = FB_BASE_URL + "/sessions/" + encodeURIComponent(roomId) + "/" + recvSubPath + "/" + seq + ".json";
+          try {
+            const res = await fetch(slotUrl);
+            if (!res.ok) return false;
+            const data = await res.json();
+            if (!data || typeof data.d !== "string") return false;
+            processedSeqs.add(seq);
+            advanceRecvSeq();
+            fetch(slotUrl, { method: "DELETE" }).catch(() => {});
+            if (ch.onmessage) await ch.onmessage({ data: data.d, seq });
+            return true;
+          } catch (_) {
+            return false;
+          } finally {
+            inFlightSeqs.delete(seq);
+          }
+        };
         const ch = {
           isRelay: true,
+          binaryType: "arraybuffer",
           get readyState() { return closed ? "closed" : "open"; },
           get bufferedAmount() { return pendingBytes; },
           onmessage: onMessage || null,
           onerror: null,
           onclose: null,
+          reserveSeq() { return sendSeq++; },
           send(jsonStr) {
             if (closed) throw new Error("보안 릴레이 채널이 종료되었습니다.");
-            const str = String(jsonStr);
-            const len = str.length;
-            pendingBytes += len;
-            sendChain = sendChain.then(() => sendOne(str, len)).catch((err) => { if (ch.onerror) ch.onerror(err); });
+            const seq = ch.reserveSeq();
+            putSlot(seq, jsonStr).catch((err) => { if (ch.onerror) ch.onerror(err); });
           },
           sendAsync(jsonStr) {
             if (closed) return Promise.reject(new Error("보안 릴레이 채널이 종료되었습니다."));
-            const str = String(jsonStr);
-            const len = str.length;
-            pendingBytes += len;
-            const p = sendChain.then(() => sendOne(str, len));
-            sendChain = p.catch(() => {});
-            return p;
+            const seq = ch.reserveSeq();
+            return putSlot(seq, jsonStr);
+          },
+          sendSlotAsync(seq, jsonStr) {
+            if (closed) return Promise.reject(new Error("보안 릴레이 채널이 종료되었습니다."));
+            return putSlot(seq, jsonStr);
           },
           getStats() { return { sendSeq, recvSeq }; },
           close() {
@@ -460,15 +601,18 @@
           pollBusy = true;
           try {
             while (!closed) {
-              const seq = recvSeq;
-              const slotUrl = FB_BASE_URL + "/sessions/" + encodeURIComponent(roomId) + "/" + recvSubPath + "/" + seq + ".json";
-              const res = await fetch(slotUrl);
-              if (!res.ok) break;
-              const data = await res.json();
-              if (!data || typeof data.d !== "string") break;
-              recvSeq = seq + 1;
-              fetch(slotUrl, { method: "DELETE" }).catch(() => {});
-              if (ch.onmessage) await ch.onmessage({ data: data.d });
+              const base = recvSeq;
+              const win = (incoming || activeRecvHint) ? RELAY_CONCURRENCY : 1;
+              const seqs = [];
+              for (let off = 0; off < win; off++) {
+                const c = base + off;
+                if (!processedSeqs.has(c) && !inFlightSeqs.has(c)) seqs.push(c);
+              }
+              if (seqs.length === 0) break;
+              const results = await Promise.all(seqs.map((s) => fetchSlot(s)));
+              const gotAny = results.some(Boolean);
+              activeRecvHint = gotAny || Boolean(incoming);
+              if (!gotAny) break;
             }
           } catch (_) {
             /* ignore transient polling error */
@@ -522,20 +666,27 @@
         }, RELAY_READY_POLL_MS);
       }
 
-      function waitForIceGathering(peerConn, timeoutMs = 5000) {
+      function waitForIceGathering(peerConn, timeoutMs = ICE_GATHER_TIMEOUT_MS) {
         return new Promise((resolve) => {
           if (peerConn.iceGatheringState === "complete") return resolve();
-          let done = false;
+          let done = false, graceTimer = null;
           const finish = () => {
             if (done) return;
             done = true;
             clearTimeout(timer);
+            if (graceTimer) clearTimeout(graceTimer);
             peerConn.removeEventListener("icegatheringstatechange", onState);
             peerConn.removeEventListener("icecandidate", onCand);
             resolve();
           };
           const onState = () => { if (peerConn.iceGatheringState === "complete") finish(); };
-          const onCand = (e) => { if (!e.candidate) finish(); };
+          const onCand = (e) => {
+            if (!e.candidate) return finish();
+            const cs = e.candidate.candidate || "";
+            if ((cs.includes("typ srflx") || cs.includes("typ host")) && !graceTimer) {
+              graceTimer = setTimeout(finish, ICE_CANDIDATE_GRACE_MS);
+            }
+          };
           const timer = setTimeout(finish, timeoutMs);
           peerConn.addEventListener("icegatheringstatechange", onState);
           peerConn.addEventListener("icecandidate", onCand);
@@ -586,7 +737,7 @@
         await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
         const ans = await pc.createAnswer();
         await pc.setLocalDescription(ans);
-        await waitForIceGathering(pc, 5000);
+        await waitForIceGathering(pc, ICE_GATHER_TIMEOUT_MS);
         return "P2P1:" + b64u(ENC.encode(JSON.stringify({ type: "answer", sdp: pc.localDescription.sdp, pub: localKp.publicKeyB64 })));
       }
 
@@ -631,17 +782,36 @@
         } catch (err) { alertMsg("실패: " + err.message, "error"); }
       };
       $("copyAnsBtn").onclick = async () => { try { await navigator.clipboard.writeText($("ansOut").value); alertMsg("복사 완료", "success"); } catch (_) { $("ansOut").select(); } };
-      async function sendChannelFrame(ch, jsonStr) {
+      async function waitForBufferDrain(ch) {
+        if (ch.bufferedAmount <= MAX_BUFFER_HIGH) return;
+        await new Promise((resolve, reject) => {
+          let settled = false, timer = null;
+          const done = (err) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (typeof ch.removeEventListener === "function") ch.removeEventListener("bufferedamountlow", onLow);
+            if (err) reject(err); else resolve();
+          };
+          const onLow = () => done();
+          const poll = () => {
+            if (settled) return;
+            if (ch.readyState !== "open") return done(new Error("연결이 중단되었습니다."));
+            if (ch.bufferedAmount <= BUFFER_LOW_THRESHOLD || ch.bufferedAmount <= MAX_BUFFER_HIGH) return done();
+            timer = setTimeout(poll, 20);
+          };
+          if (typeof ch.addEventListener === "function") ch.addEventListener("bufferedamountlow", onLow);
+          timer = setTimeout(poll, 20);
+        });
+      }
+      async function sendChannelFrame(ch, payload) {
         if (!ch || ch.readyState !== "open") throw new Error("연결이 중단되었습니다.");
         if (ch.isRelay && typeof ch.sendAsync === "function") {
-          await ch.sendAsync(jsonStr);
+          await ch.sendAsync(payload);
           return;
         }
-        while (ch.bufferedAmount > 1048576) {
-          await new Promise((r) => setTimeout(r, 25));
-          if (ch.readyState !== "open") throw new Error("연결이 중단되었습니다.");
-        }
-        ch.send(jsonStr);
+        await waitForBufferDrain(ch);
+        ch.send(payload);
       }
 
       $("resetBtn").onclick = () => { resetRt(); alertMsg("세션 파기 완료", "info"); };
@@ -651,31 +821,79 @@
         const ch = getActiveChannel();
         if (!f || !ch || ch.readyState !== "open" || !keys) return;
         if (isSending) return alertMsg("이미 다른 파일을 전송 중입니다.", "info");
-        if (ch.isRelay && f.size > MAX_RELAY_SIZE) return alertMsg("보안 릴레이 모드에서는 최대 10MB까지 전송할 수 있습니다.", "error");
+        if (ch.isRelay && f.size > MAX_RELAY_SIZE) return alertMsg("보안 릴레이 모드에서는 최대 30MB까지 전송할 수 있습니다.", "error");
         if (f.size > MAX_SIZE) return alertMsg("최대 100MB 제한", "error");
         isSending = true;
         $("pickSendBtn").disabled = true;
+        const startedAt = performance.now();
+        const isRelay = Boolean(ch.isRelay);
+        const chunkSize = isRelay ? RELAY_CHUNK_SIZE : DIRECT_CHUNK_SIZE;
+        let sentChunks = 0, sentBytes = 0, total = 1, totalBytes = f.size;
+        const updateSendUI = () => {
+          const pct = Math.round((sentChunks / total) * 100);
+          const el = performance.now() - startedAt;
+          $("progFill").style.width = pct + "%";
+          $("progLabel").textContent = (isRelay ? "릴레이 전송 중: " : "전송 중: ") + f.name + " · " + pct + "% · " + fmtElapsed(el) + " (" + fmtSpeed(sentBytes, el) + ")";
+        };
+        $("progWrap").classList.remove("hidden");
+        $("progFill").style.width = "0%";
+        $("progLabel").textContent = (isRelay ? "릴레이 전송 준비: " : "암호화 준비: ") + f.name + " · 0% · 0.0초";
+        stopSendTimer();
+        sendTimer = setInterval(updateSendUI, 100);
         try {
           const buf = new Uint8Array(await f.arrayBuffer());
+          totalBytes = buf.length;
           const tid = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-          const total = Math.max(1, Math.ceil(buf.length / CHUNK));
+          total = Math.max(1, Math.ceil(buf.length / chunkSize));
           await sendChannelFrame(ch, JSON.stringify({ kind: "file_start", tid, payload: b64u(await enc2(keys, ENC.encode(JSON.stringify({ name: f.name, type: f.type, size: buf.length, totalChunks: total })), "start|" + tid)) }));
-          $("progWrap").classList.remove("hidden");
-          $("progFill").style.width = "0%";
-          for (let i = 0; i < total; i++) {
-            const sl = buf.subarray(i * CHUNK, Math.min((i + 1) * CHUNK, buf.length));
-            const enc = await enc2(keys, sl, "chunk|" + tid + "|" + i);
-            await sendChannelFrame(ch, JSON.stringify({ kind: "file_chunk", tid, idx: i, payload: b64u(enc) }));
-            const pct = Math.round(((i + 1) / total) * 100);
-            $("progFill").style.width = pct + "%";
-            $("progLabel").textContent = (ch.isRelay ? "릴레이 전송 중 (" : "전송 중 (") + pct + "%)";
+          if (isRelay) {
+            let nextIdx = 0;
+            const wCount = Math.min(RELAY_CONCURRENCY, total);
+            const workers = Array.from({ length: wCount }, async () => {
+              while (true) {
+                const i = nextIdx;
+                if (i >= total) return;
+                nextIdx++;
+                const sl = buf.subarray(i * chunkSize, Math.min((i + 1) * chunkSize, buf.length));
+                const enc = await enc2(keys, sl, "chunk|" + tid + "|" + i);
+                const seq = ch.reserveSeq();
+                await ch.sendSlotAsync(seq, JSON.stringify({ kind: "file_chunk", tid, idx: i, payload: b64u(enc) }));
+                sentChunks++;
+                sentBytes += sl.byteLength;
+                updateSendUI();
+              }
+            });
+            await Promise.all(workers);
+          } else {
+            for (let base = 0; base < total; base += DIRECT_PIPELINE_BATCH) {
+              const end = Math.min(base + DIRECT_PIPELINE_BATCH, total);
+              const idxs = [];
+              for (let i = base; i < end; i++) idxs.push(i);
+              const batch = await Promise.all(idxs.map(async (i) => {
+                const sl = buf.subarray(i * chunkSize, Math.min((i + 1) * chunkSize, buf.length));
+                const enc = await enc2(keys, sl, "chunk|" + tid + "|" + i);
+                return { byteLength: sl.byteLength, frame: encBinChunk(tid, i, enc) };
+              }));
+              for (const item of batch) {
+                await sendChannelFrame(ch, item.frame);
+                sentChunks++;
+                sentBytes += item.byteLength;
+                updateSendUI();
+              }
+            }
           }
           await sendChannelFrame(ch, JSON.stringify({ kind: "file_end", tid, payload: b64u(await enc2(keys, ENC.encode(JSON.stringify({ done: true, totalChunks: total })), "end|" + tid)) }));
+          stopSendTimer();
+          const elapsedMs = performance.now() - startedAt;
+          $("progFill").style.width = "100%";
+          $("progLabel").textContent = "전송 완료: " + f.name + " (" + fmtSz(totalBytes) + " · " + fmtElapsed(elapsedMs) + " · " + fmtSpeed(totalBytes, elapsedMs) + ")";
           wipe(buf);
-          alertMsg("전송 완료: " + f.name, "success");
+          alertMsg("전송 완료: " + f.name + " (" + fmtSz(totalBytes) + " · " + fmtElapsed(elapsedMs) + " · " + fmtSpeed(totalBytes, elapsedMs) + ")", "success");
         } catch (err) {
+          stopSendTimer();
           alertMsg("전송 실패: " + (err && err.message ? err.message : "오류"), "error");
         } finally {
+          stopSendTimer();
           isSending = false;
           $("pickSendBtn").disabled = false;
         }
